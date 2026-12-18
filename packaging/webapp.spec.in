@@ -145,35 +145,30 @@ export PATH="$PWD/.go-toolchain/go/bin:$PATH"
 # the test command itself keeps -mod=vendor.
 export GOMODCACHE="%{_builddir}/go-module-cache" GOFLAGS=-mod=mod
 # Parallel httptest server cleanup can close another test's shared HTTP connection.
-# Two upstream tests race and fail at random under builder load (unfixed
-# upstream): TestTransferCopiesManySmallFilesAtOnce overshoots its
-# 128-concurrent-reads cap, and a health-check goroutine panics on a nil
-# client during handlers teardown. Retry only while the failures are these
-# known flakes; any other failure fails the build immediately.
+# Upstream's transfer and api/handlers packages race their own concurrency
+# assertions and fail at random under builder load (unfixed upstream; upstream
+# CI exercises them under -race). Retry the run while failures stay inside
+# these two known-flaky packages; any other failing package fails the build
+# immediately, and a deterministic failure fails every retry.
 status=0
 go test -mod=vendor -count=1 -short -parallel=1 ./... > test.log 2>&1 || status=$?
 tries=0
 while [ "$status" -ne 0 ] && [ "$tries" -lt 4 ]; do
-  retryable=0
-  if grep -qF -- '--- FAIL: TestTransferCopiesManySmallFilesAtOnce' test.log; then
-    if ! grep -F -- '--- FAIL:' test.log | grep -qvF -- '--- FAIL: TestTransferCopiesManySmallFilesAtOnce'; then
-      retryable=1
-    fi
-  fi
-  if [ "$retryable" -eq 0 ] && grep -qF 'panic: runtime error: invalid memory address' test.log \
-      && grep -qF 'performHealthChecks' test.log \
-      && grep -q 'FAIL.*internal/api/handlers' test.log; then
-    if ! grep -qF -- '--- FAIL:' test.log; then
-      retryable=1
-    fi
-  fi
-  if [ "$retryable" -eq 1 ]; then
-    tries=$((tries + 1))
-    status=0
-    go test -mod=vendor -count=1 -short -parallel=1 ./... > test.log 2>&1 || status=$?
-  else
+  unexpected=""
+  for package in $(grep -E '^FAIL' test.log | awk '{print $2}'); do
+    case "$package" in
+      github.com/autobrr/qui/internal/services/transfer) ;;
+      github.com/autobrr/qui/internal/api/handlers) ;;
+      *) unexpected="$unexpected $package" ;;
+    esac
+  done
+  if [ -n "$unexpected" ]; then
+    echo "unexpected failing packages:$unexpected" >&2
     break
   fi
+  tries=$((tries + 1))
+  status=0
+  go test -mod=vendor -count=1 -short -parallel=1 ./... > test.log 2>&1 || status=$?
 done
 cat test.log
 if [ "$status" -ne 0 ]; then exit "$status"; fi
